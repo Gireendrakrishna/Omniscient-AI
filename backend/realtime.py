@@ -1,14 +1,18 @@
 """
 Real-Time WebSocket Communication Hub (backend/realtime.py)
-Manages active WebSocket connections and broadcasts live supervisor telemetry,
-agent execution events, and system job updates to connected clients on `/ws/telemetry`.
+Manages active WebSocket connections on `/ws/telemetry`:
+- Validates optional JWT `?token=<jwt>` query parameter (closes with 1008 on invalid/expired token)
+- Broadcasts live supervisor telemetry and `chat_completed` events to connected clients
+- Handles ping/pong heartbeats and clean disconnect cleanup
 """
 
 import asyncio
-from typing import Any, Dict, Set
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from typing import Any, Dict, Optional, Set
+from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+import jwt
 
 from database import now_iso
+from security import decode_access_token
 
 router = APIRouter()
 
@@ -21,13 +25,14 @@ class ConnectionManager:
     def active_count(self) -> int:
         return len(self._connections)
 
-    async def connect(self, websocket: WebSocket) -> None:
+    async def connect(self, websocket: WebSocket, user_id: Optional[str] = None) -> None:
         await websocket.accept()
         self._connections.add(websocket)
         await websocket.send_json(
             {
                 "type": "connected",
                 "message": "Omniscient AI live telemetry stream connected.",
+                "authenticated": bool(user_id),
                 "active_clients": self.active_count,
                 "timestamp": now_iso(),
             }
@@ -54,8 +59,19 @@ ws_manager = ConnectionManager()
 
 
 @router.websocket("/ws/telemetry")
-async def websocket_telemetry(websocket: WebSocket) -> None:
-    await ws_manager.connect(websocket)
+async def websocket_telemetry(
+    websocket: WebSocket,
+    token: Optional[str] = Query(default=None),
+) -> None:
+    user_id: Optional[str] = None
+    if token:
+        try:
+            user_id = decode_access_token(token.strip())
+        except jwt.PyJWTError:
+            await websocket.close(code=1008, reason="Invalid or expired authentication token")
+            return
+
+    await ws_manager.connect(websocket, user_id=user_id)
     try:
         while True:
             raw = await websocket.receive_text()

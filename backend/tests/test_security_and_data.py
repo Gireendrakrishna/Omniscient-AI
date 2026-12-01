@@ -374,3 +374,39 @@ def test_auth_middleware_and_ownership_403_and_409_conflicts(temp_db, env, tmp_p
     with pytest.raises(HTTPException) as missing_conv:
         run(api_delete_conversation("nonexistent-conv-id", authorization=alice_hdr))
     assert missing_conv.value.status_code == 404
+
+
+def test_sql_explain_query_plan_uses_indexes_and_orm_route(temp_db):
+    from edtech.router import api_get_course
+
+    plan = database.explain_query_plan(
+        "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC",
+        ("c1",),
+    )
+    plan_text = " ".join(str(row) for row in plan)
+    assert "idx_messages_conversation_created" in plan_text
+
+    # Verify live SQLAlchemy ORM endpoint loads course + related quizzes/assignments
+    res = run(api_get_course("course-1"))
+    assert res["course"]["id"] == "course-1"
+    assert res["course"]["quizzes_count"] >= 1
+    assert res["course"]["assignments_count"] >= 1
+
+
+def test_websocket_rejects_invalid_jwt_and_scheduler_overlap_guard(env):
+    from realtime import websocket_telemetry
+    from scheduler import MaintenanceScheduler
+
+    closed = []
+
+    class FakeBadWS:
+        async def close(self, code=1000, reason=""):
+            closed.append((code, reason))
+
+    run(websocket_telemetry(FakeBadWS(), token="invalid.jwt.token"))
+    assert closed and closed[0][0] == 1008
+
+    sched = MaintenanceScheduler(interval_seconds=60)
+    sched._is_executing = True
+    overlap = sched.run_once()
+    assert overlap["skipped"] is True and sched.skipped_overlaps == 1

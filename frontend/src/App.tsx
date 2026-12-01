@@ -93,10 +93,12 @@ export const App: React.FC = () => {
     bootstrapSession();
   }, []);
 
-  // Real-time WebSocket telemetry subscription
+  // Real-time WebSocket telemetry subscription (with JWT auth query param when signed in)
   useEffect(() => {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/ws/telemetry`;
+    const token = getStoredToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    const wsUrl = `${protocol}//${window.location.host}/ws/telemetry${qs}`;
     let ws: WebSocket | null = null;
     try {
       ws = new WebSocket(wsUrl);
@@ -121,7 +123,7 @@ export const App: React.FC = () => {
         ws.close();
       }
     };
-  }, []);
+  }, [currentUser?.id]);
 
   useEffect(() => {
     scheduleEventLoopFlush(
@@ -223,6 +225,31 @@ export const App: React.FC = () => {
     { to: "/history", label: "Conversation History", icon: History, end: false },
     { to: "/settings", label: "Settings", icon: Settings, end: false },
   ];
+
+  const requireAuthElement = (element: React.ReactNode) => {
+    if (!currentUser) {
+      return (
+        <div className="max-w-md mx-auto mt-16 surface-card text-center space-y-4">
+          <h2 className="text-lg font-bold text-[#FFFFFF]">Authentication Required</h2>
+          <p className="text-xs text-[#BDBDBD]">
+            Please sign in to access your saved history, research notes, and account settings.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setAuthMode("login");
+              setAuthModalOpen(true);
+            }}
+            className="btn-primary"
+          >
+            <LogIn className="w-3.5 h-3.5" />
+            Sign In
+          </button>
+        </div>
+      );
+    }
+    return <>{element}</>;
+  };
 
   return (
     <div className="min-h-screen h-screen flex flex-col lg:flex-row bg-[#000000] text-[#FFFFFF] overflow-hidden">
@@ -454,7 +481,7 @@ export const App: React.FC = () => {
             <Route path="/edtech" element={<EdTechView currentUser={currentUser} />} />
             <Route
               path="/history"
-              element={
+              element={requireAuthElement(
                 <HistoryView
                   conversations={conversations}
                   onSelectConversation={selectConversation}
@@ -462,11 +489,11 @@ export const App: React.FC = () => {
                   onClearAllConversations={handleClearAllConversations}
                   onStartNewChat={startNewChat}
                 />
-              }
+              )}
             />
             <Route
               path="/settings"
-              element={
+              element={requireAuthElement(
                 <SettingsView
                   currentUser={currentUser}
                   memories={memories}
@@ -479,7 +506,7 @@ export const App: React.FC = () => {
                   onLogout={handleLogout}
                   onRefreshState={refreshWorkspaceState}
                 />
-              }
+              )}
             />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

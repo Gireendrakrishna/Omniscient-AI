@@ -424,6 +424,23 @@ class MongoNoteStore:
         self._write_json(MONGO_FALLBACK_FILE, [payload if d.get("id") == note_id else d for d in self._read_json(MONGO_FALLBACK_FILE)])
         return payload
 
+    def explain_notes_query(self, user_id: str = "u-default") -> Dict[str, Any]:
+        """Return MongoDB `.explain()` execution stats for the compound index query."""
+        db = self._get_db()
+        if db is not None:
+            plan = (
+                db["research_notes"]
+                .find({"user_id": user_id})
+                .sort([("metadata.pinned", DESCENDING), ("updated_at", DESCENDING)])
+                .explain()
+            )
+            return {"storage": "mongodb", "query_planner": plan.get("queryPlanner", {})}
+        return {
+            "storage": "mongo-schema-local",
+            "expected_index": "idx_user_pinned_updated",
+            "keys": ["user_id", "metadata.pinned", "updated_at"],
+        }
+
     # ------------------------------------------------------------------ DELETE
     def delete_note(self, note_id: str) -> bool:
         db = self._get_db()

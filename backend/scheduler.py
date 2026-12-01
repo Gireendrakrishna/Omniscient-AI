@@ -22,31 +22,41 @@ class MaintenanceScheduler:
     def __init__(self, interval_seconds: int = 300) -> None:
         self.interval_seconds = max(5, interval_seconds)
         self._task: Optional[asyncio.Task] = None
+        self._is_executing: bool = False
         self.runs_completed: int = 0
+        self.skipped_overlaps: int = 0
         self.last_run_at: Optional[str] = None
         self.last_summary: Dict[str, Any] = {}
 
     def run_once(self) -> Dict[str, Any]:
-        pruned_cache = cache.prune_expired()
-        cleaned_temp_files = 0
-        cutoff = time.time() - 3600
-        if STORAGE_DIR.exists():
-            for path in STORAGE_DIR.glob("temp_*"):
-                try:
-                    if path.is_file() and path.stat().st_mtime < cutoff:
-                        path.unlink(missing_ok=True)
-                        cleaned_temp_files += 1
-                except OSError:
-                    pass
+        if self._is_executing:
+            self.skipped_overlaps += 1
+            return {"skipped": True, "reason": "previous_run_in_progress"}
 
-        self.runs_completed += 1
-        self.last_run_at = now_iso()
-        self.last_summary = {
-            "pruned_cache_keys": pruned_cache,
-            "cleaned_temp_files": cleaned_temp_files,
-            "ran_at": self.last_run_at,
-        }
-        return self.last_summary
+        self._is_executing = True
+        try:
+            pruned_cache = cache.prune_expired()
+            cleaned_temp_files = 0
+            cutoff = time.time() - 3600
+            if STORAGE_DIR.exists():
+                for path in STORAGE_DIR.glob("temp_*"):
+                    try:
+                        if path.is_file() and path.stat().st_mtime < cutoff:
+                            path.unlink(missing_ok=True)
+                            cleaned_temp_files += 1
+                    except OSError:
+                        pass
+
+            self.runs_completed += 1
+            self.last_run_at = now_iso()
+            self.last_summary = {
+                "pruned_cache_keys": pruned_cache,
+                "cleaned_temp_files": cleaned_temp_files,
+                "ran_at": self.last_run_at,
+            }
+            return self.last_summary
+        finally:
+            self._is_executing = False
 
     async def _loop(self) -> None:
         while True:

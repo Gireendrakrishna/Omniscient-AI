@@ -3,6 +3,9 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel
 
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
 from database import get_conn, new_id, now_iso
 from edtech.agent import (
     evaluate_submission,
@@ -12,6 +15,7 @@ from edtech.agent import (
     generate_quiz,
     generate_study_plan,
 )
+from orm_models import CourseORM, build_orm_session_factory
 
 router = APIRouter()
 
@@ -117,23 +121,31 @@ async def api_ai_generate_course(payload: CourseGenRequest) -> Dict[str, Any]:
 
 @router.get("/api/courses/{course_id}", status_code=status.HTTP_200_OK)
 async def api_get_course(course_id: str) -> Dict[str, Any]:
-    conn = get_conn()
-    r = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
-    conn.close()
-    if not r:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
-    return {
-        "course": {
-            "id": r["id"],
-            "title": r["title"],
-            "code": r["code"],
-            "description": r["description"],
-            "difficulty": r["difficulty"],
-            "is_published": bool(r["is_published"]),
-            "is_enrolled": bool(r["is_enrolled"]),
-            "modules": json.loads(r["modules_json"] or "[]"),
+    """Retrieves a course and its related quizzes/assignments via SQLAlchemy 2.0 ORM."""
+    SessionLocal = build_orm_session_factory()
+    with SessionLocal() as session:
+        stmt = (
+            select(CourseORM)
+            .options(selectinload(CourseORM.quizzes), selectinload(CourseORM.assignments))
+            .where(CourseORM.id == course_id)
+        )
+        course = session.scalar(stmt)
+        if not course:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
+        return {
+            "course": {
+                "id": course.id,
+                "title": course.title,
+                "code": course.code,
+                "description": course.description,
+                "difficulty": course.difficulty,
+                "is_published": bool(course.is_published),
+                "is_enrolled": bool(course.is_enrolled),
+                "modules": json.loads(course.modules_json or "[]"),
+                "quizzes_count": len(course.quizzes),
+                "assignments_count": len(course.assignments),
+            }
         }
-    }
 
 
 @router.patch("/api/courses/{course_id}", status_code=status.HTTP_200_OK)

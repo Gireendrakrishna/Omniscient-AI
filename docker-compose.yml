@@ -2,15 +2,15 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: omniscient
-      POSTGRES_PASSWORD: omniscient_dev_password
-      POSTGRES_DB: omniscient
+      POSTGRES_USER: ${POSTGRES_USER:-omniscient}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local-dev}
+      POSTGRES_DB: ${POSTGRES_DB:-omniscient}
     ports:
       - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U omniscient"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-omniscient}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -35,7 +35,7 @@ services:
       - .env.example
     environment:
       APP_ENV: development
-      DATABASE_URL: postgresql://omniscient:omniscient_dev_password@postgres:5432/omniscient
+      DATABASE_URL: postgresql://${POSTGRES_USER:-omniscient}:${POSTGRES_PASSWORD:-change-me-local-dev}@postgres:5432/${POSTGRES_DB:-omniscient}
       MONGODB_URI: mongodb://mongo:27017
       MONGODB_DB_NAME: omniscient_ai
       REDIS_URL: redis://redis:6379/0

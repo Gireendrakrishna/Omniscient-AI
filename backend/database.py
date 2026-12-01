@@ -114,6 +114,16 @@ def transaction():
         conn.close()
 
 
+def explain_query_plan(sql: str, params: tuple = ()) -> list:
+    """Return the database query execution plan (EXPLAIN QUERY PLAN / EXPLAIN) for index verification."""
+    conn = get_conn()
+    engine = get_db_engine_info()["engine"]
+    prefix = "EXPLAIN " if engine == "postgresql" else "EXPLAIN QUERY PLAN "
+    rows = conn.execute(prefix + sql, params).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def init_db() -> None:
     conn = get_conn()
     cur = conn.cursor()
