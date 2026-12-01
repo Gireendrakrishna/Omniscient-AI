@@ -9,6 +9,7 @@ from typing import Any, Dict
 from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
 
+from cache import cache
 from code_review.router import router as code_review_router
 from config import get_api_key_settings
 from database import get_db_engine_info, init_db
@@ -17,7 +18,9 @@ from edtech.router import router as edtech_router
 from errors import register_exception_handlers
 from general_assistant.router import router as general_router
 from image_generation.router import router as image_router
-from middleware import RateLimitMiddleware, RequestContextMiddleware
+from middleware import AuthenticationMiddleware, RateLimitMiddleware, RequestContextMiddleware
+from realtime import router as realtime_router, ws_manager
+from scheduler import scheduler
 from settings import get_settings
 from web_research.router import router as research_router
 
@@ -27,7 +30,11 @@ settings = get_settings()  # validates every environment variable once, at start
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    yield
+    scheduler.start()
+    try:
+        yield
+    finally:
+        await scheduler.stop()
 
 
 app = FastAPI(
@@ -38,9 +45,10 @@ app = FastAPI(
 
 register_exception_handlers(app)
 
-# Middleware stack (the LAST one added is the OUTERMOST, so CORS wraps even 429/500 responses):
-#   CORS -> RateLimit -> RequestContext (id, timing, security headers) -> route handler
+# Middleware stack (LAST added is OUTERMOST, so CORS wraps even 401/429/500 responses):
+#   CORS -> RateLimit -> Authentication -> RequestContext (id, timing, security headers) -> Route
 app.add_middleware(RequestContextMiddleware)
+app.add_middleware(AuthenticationMiddleware)
 app.add_middleware(
     RateLimitMiddleware,
     limit_per_minute=settings.rate_limit_per_minute,
@@ -61,6 +69,12 @@ app.include_router(edtech_router)
 app.include_router(image_router)
 app.include_router(document_rag_router)
 app.include_router(research_router)
+app.include_router(realtime_router)
+
+
+@app.get("/api/system/jobs", status_code=status.HTTP_200_OK)
+async def system_jobs_status() -> Dict[str, Any]:
+    return {"scheduler": scheduler.status(), "cache_backend": cache.backend_name}
 
 
 @app.get("/api/health", status_code=status.HTTP_200_OK)
@@ -81,5 +95,8 @@ async def health_check() -> Dict[str, Any]:
                 "engine": "mongodb" if settings.mongodb_uri else "mongo-schema-local",
                 "driver": "pymongo",
             },
+            "cache": {"backend": cache.backend_name},
+            "realtime_ws": {"endpoint": "/ws/telemetry", "active_clients": ws_manager.active_count},
+            "scheduler": {"running": scheduler.status()["running"], "runs": scheduler.runs_completed},
         },
     }

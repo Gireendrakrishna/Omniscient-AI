@@ -5,9 +5,18 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Header, HTTPException, Response, status
 from pydantic import BaseModel, Field, field_validator
 
+from cache import cache
 from config import ask_llm, get_api_key_settings, save_api_keys_to_env
-from database import get_conn, new_id, now_iso
-from security import create_access_token, hash_password, user_id_from_authorization, verify_password
+from database import get_conn, new_id, now_iso, transaction
+from realtime import schedule_broadcast
+from sanitize import sanitize_text
+from security import (
+    assert_resource_owner,
+    create_access_token,
+    hash_password,
+    user_id_from_authorization,
+    verify_password,
+)
 from general_assistant.agent import run_supervisor
 from general_assistant.prompt_engine import (
     create_custom_template,
@@ -120,12 +129,18 @@ class MemoryUpdateRequest(BaseModel):
     content: Optional[str] = None
 
 
+class NoteCollectionCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    description: str = Field(default="", max_length=300)
+
+
 class NoteCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     content: str = Field(min_length=1, max_length=20000)
     category: str = "research"
     tags: List[str] = Field(default_factory=list, max_length=20)
     pinned: bool = False
+    collection_id: Optional[str] = None
 
 
 class NoteUpdateRequest(BaseModel):
@@ -134,6 +149,7 @@ class NoteUpdateRequest(BaseModel):
     category: Optional[str] = None
     tags: Optional[List[str]] = None
     pinned: Optional[bool] = None
+    collection_id: Optional[str] = None
 
 
 class ApiKeyUpdateRequest(BaseModel):
@@ -405,6 +421,16 @@ async def api_chat(
     conn.commit()
     conn.close()
 
+    schedule_broadcast(
+        "chat_completed",
+        {
+            "conversation_id": conv_id,
+            "intent": sup_res.get("intent", "general_ai"),
+            "agent_slug": agent_slug,
+            "steps": len(sup_res.get("workflow_trace", [])),
+        },
+    )
+
     return {
         "conversation_id": conv_id,
         "message_id": asst_msg_id,
@@ -502,23 +528,27 @@ async def api_get_messages(conversation_id: str) -> Dict[str, Any]:
     }
 
 
-@router.delete("/api/conversations/{conversation_id}")
-async def api_delete_conversation(conversation_id: str) -> Dict[str, Any]:
-    conn = get_conn()
-    conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
-    conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
-    conn.commit()
-    conn.close()
+@router.delete("/api/conversations/{conversation_id}", status_code=status.HTTP_200_OK)
+async def api_delete_conversation(
+    conversation_id: str,
+    authorization: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    current = _resolve_user_from_header(authorization)
+    with transaction() as conn:
+        existing = conn.execute("SELECT id, user_id FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+        assert_resource_owner(existing["user_id"], current["id"], "conversation")
+        conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+        conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
     return {"deleted": True, "conversation_id": conversation_id}
 
 
-@router.delete("/api/conversations")
+@router.delete("/api/conversations", status_code=status.HTTP_200_OK)
 async def api_clear_all_conversations() -> Dict[str, Any]:
-    conn = get_conn()
-    conn.execute("DELETE FROM messages")
-    conn.execute("DELETE FROM conversations")
-    conn.commit()
-    conn.close()
+    with transaction() as conn:
+        conn.execute("DELETE FROM messages")
+        conn.execute("DELETE FROM conversations")
     return {"cleared": True}
 
 
@@ -710,17 +740,54 @@ async def api_optimize_prompt(payload: PromptOptimizeRequest) -> Dict[str, Any]:
 # WORKSPACE RESEARCH NOTES — MONGODB SCHEMA & CRUD (/api/notes)
 # ==============================================================================
 
+@router.get("/api/note-collections", status_code=status.HTTP_200_OK)
+async def api_list_note_collections() -> Dict[str, Any]:
+    return {"collections": note_store.list_collections()}
+
+
+@router.post("/api/note-collections", status_code=status.HTTP_201_CREATED)
+async def api_create_note_collection(
+    payload: NoteCollectionCreateRequest,
+    authorization: Optional[str] = Header(default=None),
+    response: Response = None,
+) -> Dict[str, Any]:
+    user = _resolve_user_from_header(authorization)
+    try:
+        created = note_store.create_collection(
+            name=sanitize_text(payload.name, max_length=100),
+            description=sanitize_text(payload.description, max_length=300),
+            owner_id=user["id"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    if response is not None:
+        response.headers["Location"] = f"/api/note-collections/{created['collection']['id']}"
+    return created
+
+
 @router.get("/api/notes", status_code=status.HTTP_200_OK)
 async def api_list_notes(
-    category: str = "", tag: str = "", q: str = "", limit: int = 50, offset: int = 0
+    category: str = "", tag: str = "", q: str = "", collection_id: str = "", limit: int = 50, offset: int = 0
 ) -> Dict[str, Any]:
-    return note_store.list_notes(category=category, tag=tag, query=q, limit=limit, offset=offset)
+    return note_store.list_notes(
+        category=category,
+        tag=tag,
+        query=sanitize_text(q, max_length=200),
+        collection_id=collection_id,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/api/notes/stats", status_code=status.HTTP_200_OK)
 async def api_note_stats() -> Dict[str, Any]:
-    """Aggregation pipeline: note counts per category and per tag."""
-    return note_store.stats()
+    """Cached MongoDB aggregation pipeline: note counts per category and per tag."""
+    cached = cache.get_json("notes:stats")
+    if cached is not None:
+        return {**cached, "cache_hit": True}
+    data = note_store.stats()
+    cache.set_json("notes:stats", data, ttl_seconds=60)
+    return {**data, "cache_hit": False}
 
 
 @router.post("/api/notes", status_code=status.HTTP_201_CREATED)
@@ -729,17 +796,21 @@ async def api_create_note(
     authorization: Optional[str] = Header(default=None),
     response: Response = None,
 ) -> Dict[str, Any]:
-    if not payload.title.strip() or not payload.content.strip():
+    clean_title = sanitize_text(payload.title, max_length=200)
+    clean_content = sanitize_text(payload.content, max_length=20000)
+    if not clean_title or not clean_content:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Title and content are required.")
     user = _resolve_user_from_header(authorization)
     created = note_store.create_note(
-        title=payload.title,
-        content=payload.content,
+        title=clean_title,
+        content=clean_content,
         category=payload.category,
         tags=payload.tags,
         pinned=payload.pinned,
         user_id=user["id"],
+        collection_id=payload.collection_id,
     )
+    cache.invalidate_prefix("notes:")
     if response is not None:
         response.headers["Location"] = f"/api/notes/{created['note']['id']}"
     return created
@@ -754,22 +825,42 @@ async def api_get_note(note_id: str) -> Dict[str, Any]:
 
 
 @router.put("/api/notes/{note_id}", status_code=status.HTTP_200_OK)
-async def api_update_note(note_id: str, payload: NoteUpdateRequest) -> Dict[str, Any]:
+@router.patch("/api/notes/{note_id}", status_code=status.HTTP_200_OK)
+async def api_update_note(
+    note_id: str,
+    payload: NoteUpdateRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    existing = note_store.get_note(note_id)
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+    current = _resolve_user_from_header(authorization)
+    assert_resource_owner(existing.get("user_id", ""), current["id"], "note")
+
     updated = note_store.update_note(
         note_id=note_id,
-        title=payload.title,
-        content=payload.content,
+        title=sanitize_text(payload.title, max_length=200) if payload.title is not None else None,
+        content=sanitize_text(payload.content, max_length=20000) if payload.content is not None else None,
         category=payload.category,
         tags=payload.tags,
         pinned=payload.pinned,
+        collection_id=payload.collection_id,
     )
-    if not updated:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+    cache.invalidate_prefix("notes:")
     return {"note": updated}
 
 
 @router.delete("/api/notes/{note_id}", status_code=status.HTTP_200_OK)
-async def api_delete_note(note_id: str) -> Dict[str, Any]:
-    if not note_store.delete_note(note_id):
+async def api_delete_note(
+    note_id: str,
+    authorization: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    existing = note_store.get_note(note_id)
+    if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found")
+    current = _resolve_user_from_header(authorization)
+    assert_resource_owner(existing.get("user_id", ""), current["id"], "note")
+
+    note_store.delete_note(note_id)
+    cache.invalidate_prefix("notes:")
     return {"deleted": True, "note_id": note_id}

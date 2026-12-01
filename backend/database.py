@@ -4,6 +4,7 @@ Supports PostgreSQL (`DATABASE_URL=postgresql://...` via `psycopg`) and automati
 local SQLite (`omniscient.db`) fallback, using normalized relational tables and SQL JOINs.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -62,6 +63,9 @@ class _PostgresCompatConnection:
     def commit(self) -> None:
         self._conn.commit()
 
+    def rollback(self) -> None:
+        self._conn.rollback()
+
     def close(self) -> None:
         self._conn.close()
 
@@ -94,6 +98,20 @@ def get_conn():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+@contextmanager
+def transaction():
+    """ACID transaction context manager: commits on success, rolls back atomically on error."""
+    conn = get_conn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:

@@ -1,15 +1,21 @@
 """
 HTTP Middleware Layer (backend/middleware.py)
-Two Starlette `BaseHTTPMiddleware` components:
+Three Starlette `BaseHTTPMiddleware` components executed in strict order:
+  CORS -> RateLimitMiddleware -> AuthenticationMiddleware -> RequestContextMiddleware -> Route
 
 1. RequestContextMiddleware
-   - Request ID generation & propagation (`X-Request-ID`)
-   - Execution latency tracking (`X-Process-Time-Ms`)
-   - Security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`)
-   - Centralized handling of unexpected exceptions (HTTP 500)
+   - Generates/propagates `X-Request-ID`, measures `X-Process-Time-Ms`
+   - Adds security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`)
+   - Logs method, path, status, and duration WITHOUT logging tokens, cookies, or request bodies
+   - Centralizes unhandled exceptions as HTTP 500 JSON
 
-2. RateLimitMiddleware
-   - Sliding-window limiter per client IP (stricter bucket for login / signup brute-force protection)
+2. AuthenticationMiddleware
+   - Verifies `Authorization: Bearer <JWT>` once per request before route handlers run
+   - Immediately rejects malformed, tampered, or expired tokens with HTTP 401
+   - Populates `request.state.user_id` and `request.state.is_authenticated`
+
+3. RateLimitMiddleware
+   - Sliding-window per-IP rate limiter (stricter bucket on login/signup)
    - Returns HTTP 429 with `Retry-After` and `X-RateLimit-*` headers
 """
 
@@ -19,9 +25,11 @@ import time
 from typing import Deque, Dict, Tuple
 import uuid
 
-from fastapi import Request, status
+from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+
+from security import user_id_from_authorization
 
 logger = logging.getLogger("omniscient.middleware")
 
@@ -31,6 +39,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())[:8]
+        request.state.request_id = request_id
         start = time.perf_counter()
 
         try:
@@ -54,6 +63,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
+        # Intentionally log only method, path, status, and latency — never headers/tokens/bodies
         logger.info(
             "[%s] %s %s -> %s (%.2f ms)",
             request_id,
@@ -63,6 +73,34 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             duration_ms,
         )
         return response
+
+
+class AuthenticationMiddleware(BaseHTTPMiddleware):
+    """Verifies Bearer JWT once per incoming request and populates `request.state`."""
+
+    PUBLIC_PATHS = ("/api/health", "/api/auth/login", "/api/auth/signup", "/docs", "/openapi.json")
+
+    async def dispatch(self, request: Request, call_next):
+        request.state.user_id = None
+        request.state.is_authenticated = False
+
+        if request.method == "OPTIONS" or request.url.path.startswith(self.PUBLIC_PATHS):
+            return await call_next(request)
+
+        auth_header = request.headers.get("Authorization")
+        if auth_header:
+            try:
+                uid = user_id_from_authorization(auth_header)
+                request.state.user_id = uid
+                request.state.is_authenticated = bool(uid)
+            except HTTPException as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={"detail": exc.detail},
+                    headers=exc.headers or {},
+                )
+
+        return await call_next(request)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

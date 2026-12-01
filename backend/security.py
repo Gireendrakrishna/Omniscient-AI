@@ -84,3 +84,12 @@ def user_id_from_authorization(authorization: Optional[str]) -> Optional[str]:
             detail="Invalid authentication token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+def assert_resource_owner(resource_owner_id: str, actor_user_id: str, resource_name: str = "resource") -> None:
+    """Enforce ownership authorization: raises HTTP 403 Forbidden if actor does not own the resource."""
+    if resource_owner_id and actor_user_id and resource_owner_id != actor_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You do not have permission to modify or delete this {resource_name}.",
+        )

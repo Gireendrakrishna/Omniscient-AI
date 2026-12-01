@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from config import STORAGE_DIR
 from database import get_conn, new_id, now_iso
 from document_rag.agent import compare_two_documents, extract_document, query_rag
+from sanitize import sanitize_filename
 
 router = APIRouter()
 
@@ -28,7 +29,7 @@ async def api_upload_file(file: UploadFile = File(...)) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     doc_id = new_id()
-    safe_name = Path(file.filename or "document.txt").name
+    safe_name = sanitize_filename(file.filename or "document.txt")
     dest = STORAGE_DIR / f"{doc_id}_{safe_name}"
     dest.write_bytes(raw_bytes)
 
@@ -95,10 +96,18 @@ async def api_list_files() -> Dict[str, Any]:
     return {"files": files}
 
 
-@router.get("/api/documents")
+@router.get("/api/documents", status_code=status.HTTP_200_OK)
 async def api_list_documents() -> Dict[str, Any]:
     conn = get_conn()
-    rows = conn.execute("SELECT * FROM documents ORDER BY created_at DESC").fetchall()
+    # SQL LEFT JOIN combining documents with their uploader's display name
+    rows = conn.execute(
+        """
+        SELECT d.*, u.full_name AS owner_name
+        FROM documents d
+        LEFT JOIN users u ON u.id = d.user_id
+        ORDER BY d.created_at DESC
+        """
+    ).fetchall()
     conn.close()
     docs = []
     for r in rows:
@@ -107,6 +116,7 @@ async def api_list_documents() -> Dict[str, Any]:
             "id": r["id"],
             "title": r["title"],
             "doc_type": r["doc_type"],
+            "owner_name": r["owner_name"] or "Omniscient User",
             "page_count": r["page_count"],
             "summary": r["summary"],
             "key_concepts": json.loads(r["key_concepts_json"] or "[]"),

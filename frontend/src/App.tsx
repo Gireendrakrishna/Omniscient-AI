@@ -49,6 +49,7 @@ export const App: React.FC = () => {
   const [workflowTrace, setWorkflowTrace] = useState<any[]>([]);
   const [activeCitations, setActiveCitations] = useState<any[]>([]);
   const [recentExecutions, setRecentExecutions] = useState<any[]>([]);
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
 
   const [memories, setMemories] = useState<any[]>([]);
   const [apiKeySettings, setApiKeySettings] = useState<any | null>(null);
@@ -90,6 +91,36 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     bootstrapSession();
+  }, []);
+
+  // Real-time WebSocket telemetry subscription
+  useEffect(() => {
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${protocol}//${window.location.host}/ws/telemetry`;
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.onopen = () => setWsConnected(true);
+      ws.onclose = () => setWsConnected(false);
+      ws.onerror = () => setWsConnected(false);
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === "chat_completed") {
+            refreshWorkspaceState();
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      };
+    } catch {
+      setWsConnected(false);
+    }
+    return () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -464,6 +495,10 @@ export const App: React.FC = () => {
               <h2 className="text-xs font-bold uppercase tracking-wider text-[#FFFFFF]">
                 Execution Telemetry
               </h2>
+              <span
+                title={wsConnected ? "WebSocket Live" : "WebSocket Offline"}
+                className={`w-2 h-2 rounded-full ${wsConnected ? "bg-emerald-400" : "bg-[#777777]"}`}
+              />
             </div>
             <span className="text-[10px] font-mono text-[#D4AF37] uppercase">
               {currentIntent}
