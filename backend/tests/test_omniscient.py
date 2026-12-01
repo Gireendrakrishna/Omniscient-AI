@@ -225,7 +225,7 @@ def test_omniscient_platform():
         # 12. Middleware & HTTP Headers Verification
         from fastapi.responses import JSONResponse
         from starlette.requests import Request
-        from main import request_context_middleware
+        from middleware import RequestContextMiddleware
 
         dummy_scope = {
             "type": "http",
@@ -242,7 +242,8 @@ def test_omniscient_platform():
         async def _next(_req):
             return JSONResponse({"ok": True}, status_code=200)
 
-        mw_resp = _run_coro(request_context_middleware(dummy_req, _next))
+        mw = RequestContextMiddleware(app=None)
+        mw_resp = _run_coro(mw.dispatch(dummy_req, _next))
         assert mw_resp.status_code == 200
         assert "X-Request-ID" in mw_resp.headers
         assert "X-Process-Time-Ms" in mw_resp.headers

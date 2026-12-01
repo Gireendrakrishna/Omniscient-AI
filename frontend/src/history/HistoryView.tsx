@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { History, Pin, Plus, StickyNote, Trash2 } from "lucide-react";
+import { History, Pin, Plus, Search, StickyNote, Trash2 } from "lucide-react";
 import { apiRequest } from "../api";
 
 interface Props {
@@ -19,16 +19,26 @@ export const HistoryView: React.FC<Props> = ({
 }) => {
   // MongoDB NoSQL Schema-Validated Research Notes state
   const [notes, setNotes] = useState<any[]>([]);
+  const [noteStats, setNoteStats] = useState<any | null>(null);
   const [noteStorage, setNoteStorage] = useState<string>("mongo-schema-local");
+  const [noteQuery, setNoteQuery] = useState<string>("");
+  const [noteFilterCategory, setNoteFilterCategory] = useState<string>("");
   const [noteTitle, setNoteTitle] = useState<string>("");
   const [noteContent, setNoteContent] = useState<string>("");
   const [noteCategory, setNoteCategory] = useState<string>("research");
   const [noteTags, setNoteTags] = useState<string>("ai, architecture");
 
-  const loadNotes = async () => {
+  const loadNotes = async (q = noteQuery, cat = noteFilterCategory) => {
     try {
-      const res = await apiRequest("/api/notes");
+      const params = new URLSearchParams();
+      if (q.trim()) params.set("q", q.trim());
+      if (cat) params.set("category", cat);
+      const [res, statsRes] = await Promise.all([
+        apiRequest(`/api/notes?${params.toString()}`),
+        apiRequest("/api/notes/stats"),
+      ]);
       setNotes(res.notes || []);
+      setNoteStats(statsRes);
       if (res.storage) setNoteStorage(res.storage);
     } catch {
       // ignore
@@ -36,8 +46,8 @@ export const HistoryView: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    loadNotes();
-  }, []);
+    loadNotes(noteQuery, noteFilterCategory);
+  }, [noteQuery, noteFilterCategory]);
 
   const handleCreateNote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -149,6 +159,43 @@ export const HistoryView: React.FC<Props> = ({
               Schema-validated NoSQL document notes with embedded metadata & tag arrays ({noteStorage}).
             </p>
           </div>
+          {noteStats && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#D4AF37]">
+              <span>Pinned: {noteStats.pinned || 0}</span>
+              {noteStats.by_category?.map((c: any) => (
+                <span
+                  key={c.category}
+                  className="px-2 py-0.5 rounded bg-[#0A0A0A] border border-[#D4AF37]/30"
+                >
+                  {c.category}: {c.count}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="w-3.5 h-3.5 text-[#777777] absolute left-3 top-2.5" />
+            <input
+              type="text"
+              value={noteQuery}
+              onChange={(e) => setNoteQuery(e.target.value)}
+              placeholder="Search notes by keyword..."
+              className="input-field w-full pl-8"
+            />
+          </div>
+          <select
+            value={noteFilterCategory}
+            onChange={(e) => setNoteFilterCategory(e.target.value)}
+            className="input-field"
+          >
+            <option value="">All Categories</option>
+            <option value="research">research</option>
+            <option value="general">general</option>
+            <option value="code">code</option>
+            <option value="edtech">edtech</option>
+          </select>
         </div>
 
         <form onSubmit={handleCreateNote} className="space-y-3">

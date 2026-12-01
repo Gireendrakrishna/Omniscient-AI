@@ -115,7 +115,28 @@ async def api_ai_generate_course(payload: CourseGenRequest) -> Dict[str, Any]:
     return {"blueprint": bp, "saved_course_id": cid, "is_published": False}
 
 
-@router.patch("/api/courses/{course_id}")
+@router.get("/api/courses/{course_id}", status_code=status.HTTP_200_OK)
+async def api_get_course(course_id: str) -> Dict[str, Any]:
+    conn = get_conn()
+    r = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
+    conn.close()
+    if not r:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Course not found")
+    return {
+        "course": {
+            "id": r["id"],
+            "title": r["title"],
+            "code": r["code"],
+            "description": r["description"],
+            "difficulty": r["difficulty"],
+            "is_published": bool(r["is_published"]),
+            "is_enrolled": bool(r["is_enrolled"]),
+            "modules": json.loads(r["modules_json"] or "[]"),
+        }
+    }
+
+
+@router.patch("/api/courses/{course_id}", status_code=status.HTTP_200_OK)
 async def api_update_course(course_id: str, payload: CourseUpdateRequest) -> Dict[str, Any]:
     conn = get_conn()
     row = conn.execute("SELECT * FROM courses WHERE id = ?", (course_id,)).fetchone()
@@ -238,7 +259,8 @@ async def api_list_submissions() -> Dict[str, Any]:
     # SQL INNER JOIN + LEFT JOIN combining submissions, assignment rubrics, and author info
     rows = conn.execute(
         """
-        SELECT s.*,
+        SELECT s.id, s.assignment_id, s.content, s.score, s.ai_evaluation_json, s.status, s.submitted_at,
+               a.title AS assignment_title,
                a.max_score AS assignment_max_score,
                c.title AS course_title,
                u.full_name AS author_name
@@ -273,16 +295,18 @@ async def api_list_submissions() -> Dict[str, Any]:
 async def api_create_submission(payload: SubmissionRequest) -> Dict[str, Any]:
     conn = get_conn()
     assign = conn.execute("SELECT * FROM assignments WHERE id = ?", (payload.assignment_id,)).fetchone()
-    max_s = float(assign["max_score"]) if assign else 100.0
-    title = assign["title"] if assign else "Assignment"
+    if not assign:
+        conn.close()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assignment not found")
+    max_s = float(assign["max_score"])
     ev = evaluate_submission(payload.content, max_s)
     sid = new_id()
     conn.execute(
         """
-        INSERT INTO submissions (id, assignment_id, assignment_title, student_id, content, score, ai_evaluation_json, status, submitted_at)
-        VALUES (?, ?, ?, 'u-default', ?, ?, ?, 'evaluated', ?)
+        INSERT INTO submissions (id, assignment_id, student_id, content, score, ai_evaluation_json, status, submitted_at)
+        VALUES (?, ?, 'u-default', ?, ?, ?, 'evaluated', ?)
         """,
-        (sid, payload.assignment_id, title, payload.content, ev["suggested_score"], json.dumps(ev), now_iso()),
+        (sid, payload.assignment_id, payload.content, ev["suggested_score"], json.dumps(ev), now_iso()),
     )
     conn.commit()
     conn.close()

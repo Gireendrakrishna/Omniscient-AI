@@ -1,28 +1,27 @@
 """
 OMNISCIENT AI — Main FastAPI Server (backend/main.py)
-Connects all modular capability folders with HTTP Middleware, RESTful API routers,
-SQL (PostgreSQL / SQLite) + NoSQL (MongoDB) persistence layers, and LangGraph Supervisor.
+Wires together: validated settings, middleware stack, centralized error handlers,
+RESTful routers, SQL (PostgreSQL / SQLite) and NoSQL (MongoDB) persistence layers.
 """
 
 from contextlib import asynccontextmanager
-import logging
-import time
 from typing import Any, Dict
-import uuid
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 
 from code_review.router import router as code_review_router
-from config import get_api_key_settings, get_env
+from config import get_api_key_settings
 from database import get_db_engine_info, init_db
 from document_rag.router import router as document_rag_router
 from edtech.router import router as edtech_router
+from errors import register_exception_handlers
 from general_assistant.router import router as general_router
 from image_generation.router import router as image_router
+from middleware import RateLimitMiddleware, RequestContextMiddleware
+from settings import get_settings
 from web_research.router import router as research_router
 
-logger = logging.getLogger("omniscient.api")
+settings = get_settings()  # validates every environment variable once, at startup
 
 
 @asynccontextmanager
@@ -33,42 +32,28 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="OMNISCIENT AI — Modular Multi-Agent Platform & EdTech LMS",
-    version="2.0.0",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
-# 1. CORS Middleware
+register_exception_handlers(app)
+
+# Middleware stack (the LAST one added is the OUTERMOST, so CORS wraps even 429/500 responses):
+#   CORS -> RateLimit -> RequestContext (id, timing, security headers) -> route handler
+app.add_middleware(RequestContextMiddleware)
+app.add_middleware(
+    RateLimitMiddleware,
+    limit_per_minute=settings.rate_limit_per_minute,
+    auth_limit_per_minute=settings.auth_rate_limit_per_minute,
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    expose_headers=["X-Request-ID", "X-Process-Time-Ms", "X-RateLimit-Remaining", "Retry-After", "Location"],
 )
-
-
-# 2. Request Context, Latency & Security Headers Middleware
-@app.middleware("http")
-async def request_context_middleware(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())[:8]
-    start = time.perf_counter()
-    try:
-        response = await call_next(request)
-    except Exception as exc:
-        logger.exception("Unhandled error [%s] %s %s: %s", request_id, request.method, request.url.path, exc)
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"detail": "Internal server error", "request_id": request_id},
-        )
-
-    duration_ms = round((time.perf_counter() - start) * 1000, 2)
-    response.headers["X-Request-ID"] = request_id
-    response.headers["X-Process-Time-Ms"] = str(duration_ms)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    logger.info("[%s] %s %s -> %s (%.2f ms)", request_id, request.method, request.url.path, response.status_code, duration_ms)
-    return response
-
 
 app.include_router(general_router)
 app.include_router(code_review_router)
@@ -81,28 +66,20 @@ app.include_router(research_router)
 @app.get("/api/health", status_code=status.HTTP_200_OK)
 async def health_check() -> Dict[str, Any]:
     s = get_api_key_settings()
-    sql_info = get_db_engine_info()
-    mongo_uri = get_env("MONGODB_URI")
     return {
         "status": "healthy",
         "platform": "OMNISCIENT AI",
+        "environment": settings.app_env,
         "providers": {
             "llm": {
                 "provider": s["active_llm_provider"].upper(),
                 "model": s["groq_model"] if s["active_llm_provider"] == "groq" else s["gemini_model"],
                 "configured": True,
-                "instructions": "Groq / Gemini + Built-in Smart Fallback Engine active.",
             },
-            "sql_database": sql_info,
+            "sql_database": get_db_engine_info(),
             "nosql_mongodb": {
-                "engine": "mongodb" if mongo_uri else "mongo-schema-local",
+                "engine": "mongodb" if settings.mongodb_uri else "mongo-schema-local",
                 "driver": "pymongo",
-                "configured": True,
-            },
-            "storage": {
-                "provider": "Local Storage (./storage)",
-                "configured": True,
-                "instructions": "Stores uploaded PDFs, DOCX, PPTX, CSV, and Images.",
             },
         },
     }

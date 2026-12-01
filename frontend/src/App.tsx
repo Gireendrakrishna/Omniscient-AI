@@ -73,12 +73,14 @@ export const App: React.FC = () => {
   };
 
   const bootstrapSession = async () => {
+    // Clear any legacy non-JWT token left over from earlier versions
+    const existingToken = getStoredToken();
+    if (existingToken && existingToken.startsWith("omni-token-")) {
+      setStoredToken(null);
+    }
     try {
       const meRes = await apiRequest("/api/auth/me");
       setCurrentUser(meRes.user);
-      if (!getStoredToken() && meRes.user?.id) {
-        setStoredToken(`omni-token-${meRes.user.id}`);
-      }
       await refreshWorkspaceState();
     } catch {
       setStoredToken(null);

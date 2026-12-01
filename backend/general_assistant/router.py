@@ -1,11 +1,13 @@
 import json
+import re
 import time
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Header, HTTPException, status
-from pydantic import BaseModel
+from fastapi import APIRouter, Header, HTTPException, Response, status
+from pydantic import BaseModel, Field, field_validator
 
 from config import ask_llm, get_api_key_settings, save_api_keys_to_env
-from database import get_conn, hash_pwd, new_id, now_iso
+from database import get_conn, new_id, now_iso
+from security import create_access_token, hash_password, user_id_from_authorization, verify_password
 from general_assistant.agent import run_supervisor
 from general_assistant.prompt_engine import (
     create_custom_template,
@@ -20,30 +22,68 @@ from mongo_store import note_store
 router = APIRouter()
 
 
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _validate_email(value: str) -> str:
+    value = (value or "").strip().lower()
+    if not EMAIL_PATTERN.match(value):
+        raise ValueError("Enter a valid email address.")
+    return value
+
+
+def _validate_password_strength(value: str) -> str:
+    if len(value) < 8:
+        raise ValueError("Password must be at least 8 characters.")
+    if not re.search(r"[A-Za-z]", value) or not re.search(r"\d", value):
+        raise ValueError("Password must contain at least one letter and one number.")
+    return value
+
+
 class SignupRequest(BaseModel):
-    full_name: str
+    full_name: str = Field(min_length=2, max_length=80)
     email: str
     password: str
-    institution: Optional[str] = "Omniscient AI University"
-    department: Optional[str] = "Computer Science & AI"
-    bio: Optional[str] = "AI & Software Engineering Enthusiast"
+    institution: Optional[str] = Field(default="Omniscient AI University", max_length=120)
+    department: Optional[str] = Field(default="Computer Science & AI", max_length=120)
+    bio: Optional[str] = Field(default="AI & Software Engineering Enthusiast", max_length=300)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, value: str) -> str:
+        return _validate_email(value)
+
+    @field_validator("password")
+    @classmethod
+    def check_password(cls, value: str) -> str:
+        return _validate_password_strength(value)
 
 
 class LoginRequest(BaseModel):
     email: str
-    password: Optional[str] = ""
+    password: str = Field(min_length=1)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, value: str) -> str:
+        return _validate_email(value)
 
 
 class ProfileUpdateRequest(BaseModel):
-    full_name: Optional[str] = None
-    institution: Optional[str] = None
-    department: Optional[str] = None
-    bio: Optional[str] = None
+    full_name: Optional[str] = Field(default=None, min_length=2, max_length=80)
+    institution: Optional[str] = Field(default=None, max_length=120)
+    department: Optional[str] = Field(default=None, max_length=120)
+    bio: Optional[str] = Field(default=None, max_length=300)
     new_password: Optional[str] = None
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_new_password(cls, value):
+        return _validate_password_strength(value) if value else value
 
 
 class ChatRequest(BaseModel):
-    prompt: str
+    prompt: str = Field(min_length=1, max_length=20000)
     conversation_id: Optional[str] = None
     agent: Optional[str] = "supervisor"
     attached_file_ids: Optional[List[str]] = None
@@ -69,8 +109,8 @@ class PromptOptimizeRequest(BaseModel):
 
 
 class MemoryCreateRequest(BaseModel):
-    key: str
-    content: str
+    key: str = Field(min_length=1, max_length=80)
+    content: str = Field(min_length=1, max_length=1000)
     memory_type: str = "user_preference"
     is_user_approved: bool = True
 
@@ -81,10 +121,10 @@ class MemoryUpdateRequest(BaseModel):
 
 
 class NoteCreateRequest(BaseModel):
-    title: str
-    content: str
+    title: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=20000)
     category: str = "research"
-    tags: List[str] = []
+    tags: List[str] = Field(default_factory=list, max_length=20)
     pinned: bool = False
 
 
@@ -134,26 +174,27 @@ def _format_user(row: Any) -> Dict[str, Any]:
 
 
 def _resolve_user_from_header(authorization: Optional[str]) -> Dict[str, Any]:
+    """Resolve the caller from a signed JWT; anonymous local mode falls back to the default user."""
+    token_user_id = user_id_from_authorization(authorization)  # raises 401 on a bad / expired token
     conn = get_conn()
-    user_id = "u-default"
-    if isinstance(authorization, str) and "omni-token-" in authorization:
-        user_id = authorization.split("omni-token-", 1)[1].strip()
-    row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (token_user_id or "u-default",)).fetchone()
+    if not row and token_user_id:
+        conn.close()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account no longer exists.")
     if not row:
-        row = conn.execute("SELECT * FROM users ORDER BY rowid ASC LIMIT 1").fetchone()
+        row = conn.execute("SELECT * FROM users ORDER BY created_at ASC LIMIT 1").fetchone()
     conn.close()
     if not row:
-        return {
-            "id": "u-default",
-            "email": "user@omniscient.ai",
-            "full_name": "Alex Rivera",
-            "institution": "Omniscient AI University",
-            "department": "Computer Science & AI",
-            "bio": "AI & Software Engineering Enthusiast",
-            "streak": 7,
-            "profile": {"learning_streak": 7},
-        }
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No user accounts exist.")
     return _format_user(row)
+
+
+def _token_response(user_obj: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "access_token": create_access_token(user_obj["id"]),
+        "token_type": "bearer",
+        "user": user_obj,
+    }
 
 
 # ==============================================================================
@@ -161,20 +202,17 @@ def _resolve_user_from_header(authorization: Optional[str]) -> Dict[str, Any]:
 # ==============================================================================
 
 @router.post("/api/auth/signup", status_code=status.HTTP_201_CREATED)
-async def api_signup(payload: SignupRequest) -> Dict[str, Any]:
+async def api_signup(payload: SignupRequest, response: Response = None) -> Dict[str, Any]:
     email_clean = payload.email.strip().lower()
-    if not email_clean or "@" not in email_clean:
-        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
-    if not payload.full_name.strip():
-        raise HTTPException(status_code=400, detail="Please enter your full name.")
-    if len(payload.password or "") < 4:
-        raise HTTPException(status_code=400, detail="Password must be at least 4 characters.")
 
     conn = get_conn()
     existing = conn.execute("SELECT id FROM users WHERE LOWER(email) = ?", (email_clean,)).fetchone()
     if existing:
         conn.close()
-        raise HTTPException(status_code=400, detail="An account with this email already exists. Please log in.")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists. Please log in.",
+        )
 
     uid = f"u-{new_id()[:8]}"
     conn.execute(
@@ -185,7 +223,7 @@ async def api_signup(payload: SignupRequest) -> Dict[str, Any]:
         (
             uid,
             email_clean,
-            hash_pwd(payload.password),
+            hash_password(payload.password),
             payload.full_name.strip(),
             (payload.institution or "Omniscient AI University").strip(),
             (payload.department or "Computer Science & AI").strip(),
@@ -196,43 +234,44 @@ async def api_signup(payload: SignupRequest) -> Dict[str, Any]:
     conn.commit()
     row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
     conn.close()
-    user_obj = _format_user(row)
-    return {
-        "access_token": f"omni-token-{user_obj['id']}",
-        "token_type": "bearer",
-        "user": user_obj,
-    }
+    if response is not None:
+        response.headers["Location"] = "/api/auth/me"
+    return _token_response(_format_user(row))
 
 
-@router.post("/api/auth/login")
+@router.post("/api/auth/login", status_code=status.HTTP_200_OK)
 async def api_login(payload: LoginRequest) -> Dict[str, Any]:
     email_clean = payload.email.strip().lower()
     conn = get_conn()
     row = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email_clean,)).fetchone()
-    conn.close()
 
+    # One generic message for both "unknown email" and "wrong password" (prevents user enumeration)
+    invalid = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid email or password.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
     if not row:
-        raise HTTPException(status_code=401, detail="No account found with that email. Please Sign Up first.")
+        conn.close()
+        raise invalid
 
-    stored_hash = row["password_hash"] if "password_hash" in row.keys() else ""
-    if stored_hash and payload.password:
-        if hash_pwd(payload.password) != stored_hash:
-            raise HTTPException(status_code=401, detail="Incorrect password. Please try again.")
-
-    user_obj = _format_user(row)
-    return {
-        "access_token": f"omni-token-{user_obj['id']}",
-        "token_type": "bearer",
-        "user": user_obj,
-    }
+    ok, needs_rehash = verify_password(payload.password or "", row["password_hash"] or "")
+    if not ok:
+        conn.close()
+        raise invalid
+    if needs_rehash:  # transparently upgrade legacy SHA-256 hashes to bcrypt
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(payload.password), row["id"]))
+        conn.commit()
+    conn.close()
+    return _token_response(_format_user(row))
 
 
-@router.get("/api/auth/me")
+@router.get("/api/auth/me", status_code=status.HTTP_200_OK)
 async def api_me(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     return {"user": _resolve_user_from_header(authorization)}
 
 
-@router.put("/api/auth/profile")
+@router.put("/api/auth/profile", status_code=status.HTTP_200_OK)
 async def api_update_profile(
     payload: ProfileUpdateRequest,
     authorization: Optional[str] = Header(default=None),
@@ -244,13 +283,13 @@ async def api_update_profile(
     row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
     if not row:
         conn.close()
-        raise HTTPException(status_code=404, detail="User not found.")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
 
     full_name = payload.full_name.strip() if payload.full_name else row["full_name"]
     institution = payload.institution.strip() if payload.institution is not None else (row["institution"] or "")
     department = payload.department.strip() if payload.department is not None else (row["department"] or "")
     bio = payload.bio.strip() if payload.bio is not None else (row["bio"] or "")
-    pwd_hash = hash_pwd(payload.new_password) if (payload.new_password and len(payload.new_password) >= 4) else (row["password_hash"] or "")
+    pwd_hash = hash_password(payload.new_password) if payload.new_password else (row["password_hash"] or "")
 
     conn.execute(
         """
@@ -374,7 +413,9 @@ async def api_chat(
 
 
 @router.get("/api/conversations", status_code=status.HTTP_200_OK)
-async def api_list_conversations() -> Dict[str, Any]:
+async def api_list_conversations(limit: int = 50, offset: int = 0) -> Dict[str, Any]:
+    limit = max(1, min(int(limit), 200))  # pagination: bounded page size
+    offset = max(0, int(offset))
     conn = get_conn()
     # SQL JOIN aggregating message count and author metadata per conversation
     rows = conn.execute(
@@ -390,8 +431,11 @@ async def api_list_conversations() -> Dict[str, Any]:
         LEFT JOIN messages m ON m.conversation_id = c.id
         GROUP BY c.id, c.title, c.active_agent, c.updated_at, u.full_name
         ORDER BY c.updated_at DESC
-        """
+        LIMIT ? OFFSET ?
+        """,
+        (limit, offset),
     ).fetchall()
+    total = conn.execute("SELECT COUNT(*) AS n FROM conversations").fetchone()["n"]
     conn.close()
     convs = [
         {
@@ -404,7 +448,7 @@ async def api_list_conversations() -> Dict[str, Any]:
         }
         for r in rows
     ]
-    return {"conversations": convs}
+    return {"conversations": convs, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/api/conversations/{conversation_id}", status_code=status.HTTP_200_OK)
@@ -667,19 +711,28 @@ async def api_optimize_prompt(payload: PromptOptimizeRequest) -> Dict[str, Any]:
 # ==============================================================================
 
 @router.get("/api/notes", status_code=status.HTTP_200_OK)
-async def api_list_notes(category: str = "", tag: str = "") -> Dict[str, Any]:
-    return note_store.list_notes(category=category, tag=tag)
+async def api_list_notes(
+    category: str = "", tag: str = "", q: str = "", limit: int = 50, offset: int = 0
+) -> Dict[str, Any]:
+    return note_store.list_notes(category=category, tag=tag, query=q, limit=limit, offset=offset)
+
+
+@router.get("/api/notes/stats", status_code=status.HTTP_200_OK)
+async def api_note_stats() -> Dict[str, Any]:
+    """Aggregation pipeline: note counts per category and per tag."""
+    return note_store.stats()
 
 
 @router.post("/api/notes", status_code=status.HTTP_201_CREATED)
 async def api_create_note(
     payload: NoteCreateRequest,
     authorization: Optional[str] = Header(default=None),
+    response: Response = None,
 ) -> Dict[str, Any]:
     if not payload.title.strip() or not payload.content.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Title and content are required.")
     user = _resolve_user_from_header(authorization)
-    return note_store.create_note(
+    created = note_store.create_note(
         title=payload.title,
         content=payload.content,
         category=payload.category,
@@ -687,6 +740,9 @@ async def api_create_note(
         pinned=payload.pinned,
         user_id=user["id"],
     )
+    if response is not None:
+        response.headers["Location"] = f"/api/notes/{created['note']['id']}"
+    return created
 
 
 @router.get("/api/notes/{note_id}", status_code=status.HTTP_200_OK)

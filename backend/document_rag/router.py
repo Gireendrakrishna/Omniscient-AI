@@ -115,7 +115,44 @@ async def api_list_documents() -> Dict[str, Any]:
     return {"documents": docs}
 
 
-@router.post("/api/rag/query")
+@router.get("/api/documents/{document_id}", status_code=status.HTTP_200_OK)
+async def api_get_document(document_id: str) -> Dict[str, Any]:
+    conn = get_conn()
+    r = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+    conn.close()
+    if not r:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    return {
+        "document": {
+            "id": r["id"],
+            "title": r["title"],
+            "doc_type": r["doc_type"],
+            "page_count": r["page_count"],
+            "summary": r["summary"],
+            "key_concepts": json.loads(r["key_concepts_json"] or "[]"),
+            "chunks_count": len(json.loads(r["chunks_json"] or "[]")),
+        }
+    }
+
+
+@router.delete("/api/documents/{document_id}", status_code=status.HTTP_200_OK)
+async def api_delete_document(document_id: str) -> Dict[str, Any]:
+    conn = get_conn()
+    r = conn.execute("SELECT id, file_path FROM documents WHERE id = ?", (document_id,)).fetchone()
+    if not r:
+        conn.close()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+    conn.commit()
+    conn.close()
+    try:
+        Path(r["file_path"]).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {"deleted": True, "document_id": document_id}
+
+
+@router.post("/api/rag/query", status_code=status.HTTP_200_OK)
 async def api_rag_query(payload: RagQueryRequest) -> Dict[str, Any]:
     conn = get_conn()
     rows = conn.execute("SELECT * FROM documents ORDER BY created_at DESC").fetchall()

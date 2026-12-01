@@ -5,7 +5,6 @@ local SQLite (`omniscient.db`) fallback, using normalized relational tables and 
 """
 
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 import sqlite3
@@ -13,8 +12,27 @@ from typing import Any
 import uuid
 
 from config import ROOT_DIR, get_env
+from security import hash_password
 
 DB_PATH = ROOT_DIR / "omniscient.db"
+
+
+class _HybridRow(dict):
+    """PostgreSQL row supporting both `row["col"]` and `row[0]`, like sqlite3.Row."""
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+def _pg_row_factory(cursor):
+    columns = [c.name for c in cursor.description] if cursor.description else []
+
+    def make_row(values):
+        return _HybridRow(zip(columns, values))
+
+    return make_row
 
 
 class _PostgresCompatConnection:
@@ -56,10 +74,6 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def hash_pwd(password: str) -> str:
-    return hashlib.sha256((password or "").encode("utf-8")).hexdigest()
-
-
 def get_db_engine_info() -> dict:
     dsn = get_env("DATABASE_URL") or os.environ.get("DATABASE_URL", "").strip()
     if dsn.startswith(("postgres://", "postgresql://")):
@@ -72,13 +86,13 @@ def get_conn():
     if dsn.startswith(("postgres://", "postgresql://")):
         try:
             import psycopg
-            from psycopg.rows import dict_row
 
-            return _PostgresCompatConnection(psycopg.connect(dsn, row_factory=dict_row))
+            return _PostgresCompatConnection(psycopg.connect(dsn, row_factory=_pg_row_factory))
         except Exception:
             pass
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -87,6 +101,8 @@ def init_db() -> None:
     cur = conn.cursor()
     engine = get_db_engine_info()["engine"]
 
+    # Normalized relational schema (3NF): every fact is stored once and linked through
+    # foreign keys; denormalized copies (e.g. assignment titles) are fetched with JOINs.
     cur.executescript(
         """
         CREATE TABLE IF NOT EXISTS users (
@@ -104,7 +120,7 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS conversations (
             id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             title TEXT NOT NULL,
             active_agent TEXT DEFAULT 'supervisor',
             updated_at TEXT NOT NULL
@@ -112,7 +128,7 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS messages (
             id TEXT PRIMARY KEY,
-            conversation_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
             sender_role TEXT NOT NULL,
             agent_name TEXT,
             content TEXT NOT NULL,
@@ -138,7 +154,7 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS memories (
             id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             key TEXT NOT NULL,
             content TEXT NOT NULL,
             memory_type TEXT DEFAULT 'user_preference',
@@ -148,7 +164,7 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS documents (
             id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             title TEXT NOT NULL,
             doc_type TEXT NOT NULL,
             file_path TEXT NOT NULL,
@@ -163,7 +179,7 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS generated_images (
             id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             original_prompt TEXT NOT NULL,
             enhanced_prompt TEXT NOT NULL,
             style TEXT NOT NULL,
@@ -187,7 +203,7 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS quizzes (
             id TEXT PRIMARY KEY,
-            course_id TEXT,
+            course_id TEXT REFERENCES courses(id) ON DELETE SET NULL,
             title TEXT NOT NULL,
             difficulty TEXT DEFAULT 'intermediate',
             time_limit_minutes INTEGER DEFAULT 20,
@@ -197,7 +213,7 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS assignments (
             id TEXT PRIMARY KEY,
-            course_id TEXT,
+            course_id TEXT REFERENCES courses(id) ON DELETE SET NULL,
             title TEXT NOT NULL,
             description TEXT NOT NULL,
             max_score REAL DEFAULT 100.0,
@@ -207,9 +223,8 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS submissions (
             id TEXT PRIMARY KEY,
-            assignment_id TEXT NOT NULL,
-            assignment_title TEXT,
-            student_id TEXT NOT NULL,
+            assignment_id TEXT NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+            student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             content TEXT NOT NULL,
             score REAL,
             ai_evaluation_json TEXT DEFAULT '{}',
@@ -219,7 +234,7 @@ def init_db() -> None:
 
         CREATE TABLE IF NOT EXISTS flashcards (
             id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             topic TEXT NOT NULL,
             front_question TEXT NOT NULL,
             back_answer TEXT NOT NULL,
@@ -259,9 +274,26 @@ def init_db() -> None:
         if "optimized_prompt" not in msg_cols:
             cur.execute("ALTER TABLE messages ADD COLUMN optimized_prompt TEXT DEFAULT ''")
 
-    # Seed default user if empty
-    existing = cur.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    if existing == 0:
+    # Query-performance indexes: each one matches a WHERE / JOIN / ORDER BY used by the API.
+    cur.executescript(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+        CREATE INDEX IF NOT EXISTS idx_conversations_user_updated ON conversations (user_id, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_messages_conversation_created ON messages (conversation_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_memories_user_approved ON memories (user_id, is_user_approved);
+        CREATE INDEX IF NOT EXISTS idx_documents_user_created ON documents (user_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_quizzes_course ON quizzes (course_id);
+        CREATE INDEX IF NOT EXISTS idx_assignments_course ON assignments (course_id);
+        CREATE INDEX IF NOT EXISTS idx_submissions_assignment ON submissions (assignment_id);
+        CREATE INDEX IF NOT EXISTS idx_submissions_student_date ON submissions (student_id, submitted_at);
+        CREATE INDEX IF NOT EXISTS idx_flashcards_user_topic ON flashcards (user_id, topic);
+        CREATE INDEX IF NOT EXISTS idx_templates_category ON prompt_templates (category, is_custom);
+        CREATE INDEX IF NOT EXISTS idx_agent_exec_started ON agent_executions (started_at);
+        """
+    )
+
+    # Ensure the default local-mode user always exists (foreign keys depend on it)
+    if not cur.execute("SELECT 1 AS ok FROM users WHERE id = ?", ("u-default",)).fetchone():
         cur.execute(
             """
             INSERT INTO users (id, email, password_hash, full_name, role, institution, department, bio, streak, created_at)
@@ -270,7 +302,7 @@ def init_db() -> None:
             (
                 "u-default",
                 "user@omniscient.ai",
-                hash_pwd("Omniscient@123"),
+                hash_password("Omniscient@123"),
                 "Alex Rivera",
                 "user",
                 "Omniscient AI University",
@@ -281,6 +313,8 @@ def init_db() -> None:
             ),
         )
 
+    # Seed starter LMS content only on a brand-new database
+    if cur.execute("SELECT COUNT(*) AS n FROM courses").fetchone()["n"] == 0:
         # Seed default LMS Course
         modules = [
             {

@@ -1,24 +1,34 @@
 """
 NoSQL MongoDB Schema Modeling & CRUD Persistence Layer (backend/mongo_store.py)
-- Defines explicit MongoDB `$jsonSchema` validation rules and Pydantic document models
-  (with embedded metadata subdocuments and tag arrays) for Workspace Research Notes.
-- Uses `pymongo.MongoClient` with `collMod` schema validation and compound indexes when
-  `MONGODB_URI` is configured in `.env`, falling back transparently to a local
-  schema-enforced JSON collection (`storage/mongo_notes.json`) for zero-setup demos.
+
+Schema design (collection `research_notes`):
+- Embedded sub-document `metadata` (word_count, pinned, source_conversation_id) because it is
+  always read together with the note and never queried on its own  -> no JOIN needed.
+- `tags` is an array of strings (one note : many tags) with a multikey index.
+- Server-side validation via `$jsonSchema` (`validationLevel: strict`, `validationAction: error`).
+- Indexes: compound (user_id, metadata.pinned, updated_at) for the list view,
+  multikey (tags) for tag filters, text index (title, content) for search.
+
+Operations: insert_one / find (filter, sort, skip, limit) / find_one / update_one /
+delete_one / aggregate (counts by category and by tag).
+
+When `MONGODB_URI` is empty the same operations run against a schema-checked local JSON
+file so the project still works offline during demos.
 """
 
 import json
-import os
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, field_validator
-from pymongo import ASCENDING, DESCENDING, MongoClient
+from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 
-from config import STORAGE_DIR, get_env
+from config import STORAGE_DIR
 from database import new_id, now_iso
+from settings import get_settings
 
 MONGO_FALLBACK_FILE = STORAGE_DIR / "mongo_notes.json"
+NOTE_CATEGORIES = ["general", "code", "edtech", "research"]
 
-# Explicit MongoDB $jsonSchema validator specification
+# MongoDB $jsonSchema validator specification
 RESEARCH_NOTE_COLLECTION_SCHEMA: Dict[str, Any] = {
     "$jsonSchema": {
         "bsonType": "object",
@@ -28,7 +38,7 @@ RESEARCH_NOTE_COLLECTION_SCHEMA: Dict[str, Any] = {
             "user_id": {"bsonType": "string"},
             "title": {"bsonType": "string", "minLength": 1, "maxLength": 200},
             "content": {"bsonType": "string", "minLength": 1},
-            "category": {"enum": ["general", "code", "edtech", "research"]},
+            "category": {"enum": NOTE_CATEGORIES},
             "tags": {"bsonType": "array", "items": {"bsonType": "string"}},
             "metadata": {
                 "bsonType": "object",
@@ -66,36 +76,46 @@ class ResearchNoteSchema(BaseModel):
     @field_validator("category")
     @classmethod
     def validate_category(cls, v: str) -> str:
-        allowed = {"general", "code", "edtech", "research"}
         val = (v or "research").strip().lower()
-        return val if val in allowed else "research"
+        return val if val in NOTE_CATEGORIES else "research"
+
+
+def _public(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a stored document into the API shape (`_id` -> `id`)."""
+    out = {k: v for k, v in doc.items() if k != "_id"}
+    out["id"] = str(doc.get("_id", doc.get("id")))
+    return out
 
 
 class MongoNoteStore:
-    """Repository encapsulating MongoDB schema initialization and CRUD operations."""
+    """Repository encapsulating MongoDB schema initialization, indexes and CRUD operations."""
 
     def __init__(self) -> None:
         self._client: Optional[MongoClient] = None
+        self._collection = None
 
     def _get_collection(self):
-        uri = get_env("MONGODB_URI") or os.environ.get("MONGODB_URI", "").strip()
-        if not uri:
+        if self._collection is not None:
+            return self._collection
+        settings = get_settings()
+        if not settings.mongodb_uri:
             return None
         try:
-            if self._client is None:
-                self._client = MongoClient(uri, serverSelectionTimeoutMS=2000)
-            db_name = get_env("MONGODB_DB_NAME", "omniscient_ai")
-            db = self._client[db_name]
-            existing = db.list_collection_names()
-            if "research_notes" not in existing:
-                db.create_collection("research_notes", validator=RESEARCH_NOTE_COLLECTION_SCHEMA)
+            self._client = MongoClient(settings.mongodb_uri, serverSelectionTimeoutMS=2000)
+            db = self._client[settings.mongodb_db_name]
+            options = {"validator": RESEARCH_NOTE_COLLECTION_SCHEMA, "validationLevel": "strict", "validationAction": "error"}
+            if "research_notes" not in db.list_collection_names():
+                db.create_collection("research_notes", **options)
             else:
-                db.command({"collMod": "research_notes", "validator": RESEARCH_NOTE_COLLECTION_SCHEMA})
+                db.command({"collMod": "research_notes", **options})
             col = db["research_notes"]
-            col.create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
-            col.create_index([("tags", ASCENDING)])
+            col.create_index([("user_id", ASCENDING), ("metadata.pinned", DESCENDING), ("updated_at", DESCENDING)], name="idx_user_pinned_updated")
+            col.create_index([("tags", ASCENDING)], name="idx_tags")
+            col.create_index([("title", "text"), ("content", "text")], name="idx_text_search")
+            self._collection = col
             return col
         except Exception:
+            self._client = None
             return None
 
     def _read_local(self) -> List[Dict[str, Any]]:
@@ -109,7 +129,7 @@ class MongoNoteStore:
     def _write_local(self, docs: List[Dict[str, Any]]) -> None:
         MONGO_FALLBACK_FILE.write_text(json.dumps(docs, indent=2), encoding="utf-8")
 
-    # CREATE
+    # ------------------------------------------------------------------ CREATE
     def create_note(
         self,
         title: str,
@@ -119,66 +139,111 @@ class MongoNoteStore:
         pinned: bool = False,
         user_id: str = "u-default",
     ) -> Dict[str, Any]:
-        clean_tags = [t.strip() for t in (tags or []) if t.strip()]
-        doc_model = ResearchNoteSchema(
+        clean_tags = sorted({t.strip().lower() for t in (tags or []) if t.strip()})
+        model = ResearchNoteSchema(
             user_id=user_id,
             title=title.strip(),
             content=content.strip(),
             category=category,
             tags=clean_tags,
-            metadata=NoteMetadataSchema(
-                word_count=len(content.split()),
-                pinned=pinned,
-            ),
+            metadata=NoteMetadataSchema(word_count=len(content.split()), pinned=pinned),
         )
-        mongo_doc = {"_id": doc_model.id, **doc_model.model_dump(exclude={"id"})}
-
         col = self._get_collection()
         if col is not None:
-            col.insert_one(mongo_doc)
-            return {"storage": "mongodb", "note": doc_model.model_dump()}
+            col.insert_one({"_id": model.id, **model.model_dump(exclude={"id"})})
+            return {"storage": "mongodb", "note": model.model_dump()}
 
         docs = self._read_local()
-        docs.insert(0, doc_model.model_dump())
+        docs.insert(0, model.model_dump())
         self._write_local(docs)
-        return {"storage": "mongo-schema-local", "note": doc_model.model_dump()}
+        return {"storage": "mongo-schema-local", "note": model.model_dump()}
 
-    # READ (list + single)
-    def list_notes(self, category: str = "", tag: str = "") -> Dict[str, Any]:
-        col = self._get_collection()
-        query: Dict[str, Any] = {}
+    # -------------------------------------------------------------------- READ
+    def list_notes(
+        self, category: str = "", tag: str = "", query: str = "", limit: int = 50, offset: int = 0
+    ) -> Dict[str, Any]:
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        mongo_filter: Dict[str, Any] = {}
         if category:
-            query["category"] = category.lower()
+            mongo_filter["category"] = category.lower()
         if tag:
-            query["tags"] = tag
+            mongo_filter["tags"] = tag.lower()
 
+        col = self._get_collection()
         if col is not None:
-            cursor = col.find(query).sort([("metadata.pinned", DESCENDING), ("updated_at", DESCENDING)])
-            items = [{**{k: v for k, v in d.items() if k != "_id"}, "id": str(d["_id"])} for d in cursor]
-            return {"storage": "mongodb", "schema": RESEARCH_NOTE_COLLECTION_SCHEMA, "notes": items}
+            if query:
+                mongo_filter["$text"] = {"$search": query}
+            total = col.count_documents(mongo_filter)
+            cursor = (
+                col.find(mongo_filter)
+                .sort([("metadata.pinned", DESCENDING), ("updated_at", DESCENDING)])
+                .skip(offset)
+                .limit(limit)
+            )
+            return {
+                "storage": "mongodb",
+                "schema": RESEARCH_NOTE_COLLECTION_SCHEMA,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "notes": [_public(d) for d in cursor],
+            }
 
         docs = self._read_local()
         if category:
             docs = [d for d in docs if d.get("category") == category.lower()]
         if tag:
-            docs = [d for d in docs if tag in d.get("tags", [])]
+            docs = [d for d in docs if tag.lower() in d.get("tags", [])]
+        if query:
+            needle = query.lower()
+            docs = [d for d in docs if needle in d.get("title", "").lower() or needle in d.get("content", "").lower()]
         docs.sort(key=lambda d: (d.get("metadata", {}).get("pinned", False), d.get("updated_at", "")), reverse=True)
-        return {"storage": "mongo-schema-local", "schema": RESEARCH_NOTE_COLLECTION_SCHEMA, "notes": docs}
+        return {
+            "storage": "mongo-schema-local",
+            "schema": RESEARCH_NOTE_COLLECTION_SCHEMA,
+            "total": len(docs),
+            "limit": limit,
+            "offset": offset,
+            "notes": docs[offset : offset + limit],
+        }
 
     def get_note(self, note_id: str) -> Optional[Dict[str, Any]]:
         col = self._get_collection()
         if col is not None:
-            d = col.find_one({"_id": note_id})
-            if not d:
-                return None
-            return {**{k: v for k, v in d.items() if k != "_id"}, "id": str(d["_id"])}
+            doc = col.find_one({"_id": note_id})
+            return _public(doc) if doc else None
+        return next((d for d in self._read_local() if d.get("id") == note_id), None)
 
-        for d in self._read_local():
-            if d.get("id") == note_id:
-                return d
-        return None
+    def stats(self) -> Dict[str, Any]:
+        """Aggregation pipeline: counts per category and per tag, plus pinned total."""
+        col = self._get_collection()
+        if col is not None:
+            by_category = list(col.aggregate([{"$group": {"_id": "$category", "count": {"$sum": 1}}}, {"$sort": {"count": -1}}]))
+            by_tag = list(col.aggregate([{"$unwind": "$tags"}, {"$group": {"_id": "$tags", "count": {"$sum": 1}}}, {"$sort": {"count": -1}}, {"$limit": 20}]))
+            pinned = col.count_documents({"metadata.pinned": True})
+            return {
+                "storage": "mongodb",
+                "pinned": pinned,
+                "by_category": [{"category": d["_id"], "count": d["count"]} for d in by_category],
+                "by_tag": [{"tag": d["_id"], "count": d["count"]} for d in by_tag],
+            }
 
-    # UPDATE
+        docs = self._read_local()
+        cat_counts: Dict[str, int] = {}
+        tag_counts: Dict[str, int] = {}
+        for d in docs:
+            cat_counts[d.get("category", "research")] = cat_counts.get(d.get("category", "research"), 0) + 1
+            for t in d.get("tags", []):
+                tag_counts[t] = tag_counts.get(t, 0) + 1
+        return {
+            "storage": "mongo-schema-local",
+            "pinned": sum(1 for d in docs if d.get("metadata", {}).get("pinned")),
+            "by_category": [{"category": k, "count": v} for k, v in sorted(cat_counts.items(), key=lambda x: -x[1])],
+            "by_tag": [{"tag": k, "count": v} for k, v in sorted(tag_counts.items(), key=lambda x: -x[1])][:20],
+        }
+
+    # ------------------------------------------------------------------ UPDATE
     def update_note(
         self,
         note_id: str,
@@ -192,15 +257,16 @@ class MongoNoteStore:
         if not existing:
             return None
 
+        new_content = content.strip() if content is not None else existing["content"]
         updated = ResearchNoteSchema(
             id=note_id,
             user_id=existing.get("user_id", "u-default"),
             title=title.strip() if title is not None else existing["title"],
-            content=content.strip() if content is not None else existing["content"],
+            content=new_content,
             category=category if category is not None else existing["category"],
-            tags=[t.strip() for t in tags if t.strip()] if tags is not None else existing.get("tags", []),
+            tags=sorted({t.strip().lower() for t in tags if t.strip()}) if tags is not None else existing.get("tags", []),
             metadata=NoteMetadataSchema(
-                word_count=len((content if content is not None else existing["content"]).split()),
+                word_count=len(new_content.split()),
                 pinned=pinned if pinned is not None else existing.get("metadata", {}).get("pinned", False),
                 source_conversation_id=existing.get("metadata", {}).get("source_conversation_id"),
             ),
@@ -211,19 +277,21 @@ class MongoNoteStore:
 
         col = self._get_collection()
         if col is not None:
-            col.update_one({"_id": note_id}, {"$set": {k: v for k, v in payload.items() if k != "id"}})
-            return payload
+            doc = col.find_one_and_update(
+                {"_id": note_id},
+                {"$set": {k: v for k, v in payload.items() if k != "id"}},
+                return_document=ReturnDocument.AFTER,
+            )
+            return _public(doc) if doc else None
 
-        docs = [payload if d.get("id") == note_id else d for d in self._read_local()]
-        self._write_local(docs)
+        self._write_local([payload if d.get("id") == note_id else d for d in self._read_local()])
         return payload
 
-    # DELETE
+    # ------------------------------------------------------------------ DELETE
     def delete_note(self, note_id: str) -> bool:
         col = self._get_collection()
         if col is not None:
-            res = col.delete_one({"_id": note_id})
-            return res.deleted_count > 0
+            return col.delete_one({"_id": note_id}).deleted_count > 0
 
         docs = self._read_local()
         remaining = [d for d in docs if d.get("id") != note_id]
